@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import ctypes
 import dataclasses
 import functools
 import importlib
 import itertools
+import logging
 import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+import regex as re
 import torch
 import torch.distributed as dist
 from torch._ops import OpOverload
@@ -192,6 +195,51 @@ def _promote_torch_hip_runtime() -> None:
             runtime_path,
             err,
         )
+
+
+class _AiterUntunedGemmShapes(logging.Filter):
+    """Collects the GEMM shapes AITER dispatches without a tuned config.
+
+    Parses AITER's INFO "not found tuned config" lines and passes them through
+    unchanged, so nothing is collected if AITER_LOG_LEVEL is above INFO. M is
+    left out of the key, as newer AITER logs a miss only once per N/K.
+    """
+
+    _MISS = re.compile(
+        r"shape is (?P<shape>.+?),? not found (?:tuned|usable exact/padded-M) "
+        r"config(?: on .+?)? in (?P<cfg>\S+?),? will use default config"
+    )
+    _M = re.compile(r"\bM:\s*\d+,?\s*")
+
+    def __init__(self) -> None:
+        super().__init__()
+        # config file -> shapes without M
+        self.shapes: dict[str, set[str]] = {}
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Never let a parse failure break AITER's own logging.
+        with contextlib.suppress(Exception):
+            if m := self._MISS.search(record.getMessage()):
+                shape = self._M.sub("", m["shape"])
+                seen = self.shapes.setdefault(m["cfg"], set())
+                if shape not in seen:
+                    seen.add(shape)
+                    logger.debug("AITER untuned GEMM: %s in %s", shape, m["cfg"])
+        return True
+
+    def log_summary(self) -> None:
+        if not self.shapes:
+            return
+        logger.warning(
+            "AITER has no tuned config for %d GEMM shapes (N, K) dispatched "
+            "during startup (%s); they run AITER's default kernels, which can be "
+            "much slower. Set VLLM_LOGGING_LEVEL=DEBUG to list them.",
+            sum(len(shapes) for shapes in self.shapes.values()),
+            "; ".join(f"{len(v)} in {cfg}" for cfg, v in self.shapes.items()),
+        )
+
+
+_AITER_UNTUNED_GEMM_SHAPES = _AiterUntunedGemmShapes()
 
 
 def _maybe_promote_torch_hip_runtime() -> None:
@@ -2482,6 +2530,11 @@ class rocm_aiter_ops:
             "situ": getattr(ActivationType, "Situv2", None),
         }
         return mapping.get(name)
+
+    @staticmethod
+    def log_untuned_gemm_shapes() -> None:
+        """Warn about the GEMM shapes AITER ran without a tuned config."""
+        _AITER_UNTUNED_GEMM_SHAPES.log_summary()
 
     @classmethod
     @if_aiter_supported
@@ -5691,6 +5744,32 @@ class rocm_aiter_ops:
         )
 
     @staticmethod
+    def _sanitize_mhc_delayed_rmsnorm_config(
+        raw_config: dict[str, Any] | None,
+        hidden_size: int,
+    ) -> dict[str, Any] | None:
+        """Adjust AITER's shipped `NUM_KSPLIT` (some tables are tuned for
+        H=5120) so `hidden_size` is divisible by `NUM_KSPLIT * TILE_K`
+        (e.g., GLM-5.3 H=4096). Returns `None` when already valid."""
+        if not isinstance(raw_config, dict):
+            return None
+        tile_k = raw_config.get("TILE_K")
+        ksplit = raw_config.get("NUM_KSPLIT")
+        if (
+            not isinstance(tile_k, int)
+            or not isinstance(ksplit, int)
+            or tile_k <= 0
+            or ksplit <= 1
+            or hidden_size % (ksplit * tile_k) == 0
+        ):
+            return None
+        cfg = dict(raw_config)
+        while ksplit > 1 and hidden_size % (ksplit * tile_k) != 0:
+            ksplit -= 1
+        cfg["NUM_KSPLIT"] = ksplit
+        return cfg
+
+    @staticmethod
     def mhc_fused_post_pre_delayed_rms_norm(
         residual: torch.Tensor,
         fn: torch.Tensor,
@@ -5719,6 +5798,22 @@ class rocm_aiter_ops:
             mhc_fused_post_pre_delayed_rmsnorm,
         )
 
+        extra_kwargs: dict[str, Any] = {}
+        try:
+            from aiter.ops.triton.fusions.mhc_fused_post_pre_delayed_rmsnorm import (
+                get_mhc_fused_post_pre_delayed_rmsnorm_config,
+            )
+        except ImportError:
+            get_mhc_fused_post_pre_delayed_rmsnorm_config = None
+        if get_mhc_fused_post_pre_delayed_rmsnorm_config is not None:
+            hidden_size = residual.shape[-1]
+            num_tokens = residual.numel() // (hidden_size * residual.shape[-2])
+            cfg = rocm_aiter_ops._sanitize_mhc_delayed_rmsnorm_config(
+                get_mhc_fused_post_pre_delayed_rmsnorm_config(num_tokens), hidden_size
+            )
+            if cfg is not None:
+                extra_kwargs["config"] = cfg
+
         _, post_mix, comb_mix, layer_input, next_pre_mix = (
             mhc_fused_post_pre_delayed_rmsnorm(
                 residual,
@@ -5737,6 +5832,7 @@ class rocm_aiter_ops:
                 norm_weight,
                 norm_eps,
                 residual_out=residual_out,
+                **extra_kwargs,
             )
         )
         return post_mix, comb_mix, layer_input, next_pre_mix
@@ -6190,6 +6286,8 @@ class rocm_aiter_ops:
 
 rocm_aiter_ops.register_ops_once()
 _sync_aiter_situv2_moe_env()
+if current_platform.is_rocm() and IS_AITER_FOUND:
+    logging.getLogger("aiter").addFilter(_AITER_UNTUNED_GEMM_SHAPES)
 # A forked engine or worker process must see the environment it was forked
 # with, as a spawned one would, not the flags read at import.
 os.register_at_fork(after_in_child=rocm_aiter_ops.refresh_env_variables)

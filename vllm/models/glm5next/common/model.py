@@ -135,10 +135,6 @@ def get_sparse_topk_buffer_width(config: Glm5NextTextConfig) -> int:
     return round_up(topk + kpool - 1, 128)
 
 
-_MHC_TAU = 0.05
-"""mHC routing temperature. A GLM-5.3-Flash trained value that neither the
-checkpoint nor `Glm5NextTextConfig` carries."""
-
 _MHC_POST_MULT_VALUE = 2.0
 """mHC post-multiplier. A GLM-5.3-Flash trained value that neither the
 checkpoint nor `Glm5NextTextConfig` carries."""
@@ -248,6 +244,7 @@ class Glm5NextMoE(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         routed_scale_mode: RoutedScaleMode = RoutedScaleMode.ROUTER,
+        allow_fused_shared_experts: bool = True,
     ):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -304,7 +301,11 @@ class Glm5NextMoE(nn.Module):
             vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
         )
         self.is_fused_shared_expert_enabled = False
-        if config.n_shared_experts is not None and not self.use_mega_moe:
+        if (
+            allow_fused_shared_experts
+            and config.n_shared_experts is not None
+            and not self.use_mega_moe
+        ):
             self.is_fused_shared_expert_enabled = resolve_layer_fused_shared_expert(
                 quant_config, prefix
             ) and _fused_shared_experts_tuned(parallel_config)
@@ -528,9 +529,14 @@ class Glm5NextDecoderLayer(nn.Module):
                 prefix=f"{prefix}.self_attn",
                 topk_indices_buffer=topk_indices_buffer,
                 skip_rope=config.mla_use_nope,
-                # MTP draft steps reuse each token slot's top-k, which
-                # ShardQ's compact per-rank layout would break.
-                shardq_eligible=not is_mtp_layer,
+                # MTP draft steps reuse each token slot's top-k, and DFly
+                # snapshots target top-k rows on every TP rank; ShardQ's
+                # compact per-rank prefill layout would break both.
+                shardq_eligible=not is_mtp_layer
+                and not (
+                    vllm_config.speculative_config is not None
+                    and vllm_config.speculative_config.method == "dfly"
+                ),
             )
 
         # MTP layers sit past the base model's hidden layers (layer_idx >=
@@ -580,8 +586,6 @@ class Glm5NextDecoderLayer(nn.Module):
         self.hc_ffn_fn_split: torch.Tensor | None = None
         if self.mhc and not is_mtp_layer:
             # mhc config
-            self.mhc_num_residual_streams = config.hc_mult
-            self.mhc_tau = _MHC_TAU
             self.hc_eps = config.hc_eps
             self.mhc_sinkhorn_iterations = config.hc_sinkhorn_iters
             self.mhc_post_mult_value = _MHC_POST_MULT_VALUE
