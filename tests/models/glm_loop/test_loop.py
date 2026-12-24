@@ -589,6 +589,63 @@ def test_loop_pipeline_cuts_carry_cycle0_state_across_cycles():
     assert (cycles.kv_slots, coda.kv_slots) == (cycle0, ())
 
 
+def test_loop_moes_before_aux_taps_finalize_their_outputs():
+    """A MoE that feeds an aux hidden state tap (not a region boundary) gets no
+    next norm, so it does not leave its output open for a fused boundary that
+    `_stream` cannot read; the others keep theirs, and clearing the taps
+    restores them. The taps are the GLM-5.4 DFlash2 draft's: 82 is the coda's
+    region boundary and 106 the final norm's input."""
+    from types import SimpleNamespace
+
+    from vllm.models.glm_loop.common.layout import resolve_glm_loop_layout
+    from vllm.models.glm_loop.nvidia.model import GlmLoopModel
+
+    layout = resolve_glm_loop_layout(
+        SimpleNamespace(
+            loop_prelude_layers=26,
+            loop_layers=28,
+            loop_cycles=2,
+            loop_coda_layers=24,
+            index_topk=2048,
+            loop_swa_window=128,
+        )
+    )
+    slots = layout.effective_layers
+    assert layout.region_boundaries == (26, 54, 82) and slots == 106
+    layers = [
+        SimpleNamespace(input_layernorm=f"norm{i}", mlp_output_reduced=False)
+        for i in range(slots)
+    ]
+    model = SimpleNamespace(
+        loop_layout=layout,
+        start_layer=0,
+        end_layer=slots,
+        layers=layers,
+        pp_last=True,
+        norm="final",
+    )
+
+    def bind(aux):
+        model.aux_hidden_state_layers = aux
+        GlmLoopModel._bind_next_norms(model)
+        return {
+            slot: getattr(layers[slot], "_glm_loop_next_norm", None)
+            or getattr(layers[slot], "_glm_loop_region_norm", None)
+            for slot in range(slots)
+        }
+
+    stock = bind(())
+    assert all(stock[slot] is not None for slot in range(slots))
+    assert stock[81] == "norm82" and stock[105] == "final"
+
+    tapped = bind((82, 88, 94, 100, 106))
+    assert [slot for slot in range(slots) if tapped[slot] is None] == [87, 93, 99, 105]
+    assert tapped[81] == "norm82"
+    assert all(tapped[s] == stock[s] for s in range(slots) if tapped[s] is not None)
+
+    assert bind(()) == stock
+
+
 @pytest.mark.skipif(
     torch.accelerator.device_count() < 4, reason="PP2 and PP4 need 4 GPUs"
 )
