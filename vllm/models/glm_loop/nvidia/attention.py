@@ -12,6 +12,7 @@ as required by the trained architecture. Decode-only batches on the
 """
 
 import functools
+import inspect
 from collections.abc import Callable
 from copy import copy
 from dataclasses import replace
@@ -341,6 +342,18 @@ class GlmLoopStepCache:
 # 16-head tokens share a 64-head tile, or two 64-head tokens the 128-head one.
 _PACKED_HEADS = {16: 64, 64: 128}
 
+
+@functools.cache
+def _packed_prefill_supported() -> bool:
+    """Whether this FlashMLA build's sparse prefill takes `row_group_mask`
+    (packed tiles); builds without it attend one token per tile."""
+    try:
+        params = inspect.signature(flash_mla_sparse_fwd).parameters
+    except (TypeError, ValueError):
+        return False
+    return "row_group_mask" in params
+
+
 # Up to this many tokens the indexer's [wk; weights_proj] BF16 projection runs
 # as the low-latency BF16 GEMM: 1.9 / 2.8 us at 4 / 32 tokens on GB300 against
 # cuBLAS's 4.4 / 4.5 plus its split-K reduce, same products, BF16 out.
@@ -425,6 +438,8 @@ class _Bf16Prefill:
             if (replicated and impl.dcp_world_size > 1)
             else _PACKED_HEADS.get(impl.num_heads)
         )
+        if not _packed_prefill_supported():
+            packed = None
         padded_heads = impl._compute_fp8_decode_padded_heads(impl.num_heads)
         # 64-head tokens pair up on SM100 in the two-CTA 128-head kernel up to
         # _PAIR_128_MAX_SEQ_LEN; past that, unpacked head64 avoids bitmap scan
@@ -451,10 +466,14 @@ class _Bf16Prefill:
         sliding_window: int | None = None,
         replicated: bool = False,
     ) -> "_Bf16Prefill | None":
+        # Set only when the impl reserved a BF16 prefill workspace: without one
+        # (a BF16 cache, or FP8 mixed-batch mode) prefill attends straight
+        # from the cache.
+        workspace = getattr(impl, "prefill_workspace_shape", None)
         if (
             md.num_prefills == 0
             or md.prefill_max_seq_len == 0
-            or impl.kv_cache_dtype not in ("fp8_ds_mla", "nvfp4_ds_mla")
+            or workspace is None
             or (impl.dcp_world_size > 1 and not replicated)
         ):
             return None
@@ -473,7 +492,7 @@ class _Bf16Prefill:
         max_rows = (
             impl.workspace_specs[2][0][0]
             if (replicated and impl.pcp_dcp_kv_gather)
-            else impl.prefill_workspace_shape[0]
+            else workspace[0]
         )
         if rows > max_rows:
             return None
@@ -941,6 +960,7 @@ class GlmLoopAttention(DeepseekV32Attention):
         # 64 heads: eager prefill rows pair up in the 128-head kernel.
         self._pairs_prefill = (
             _PACKED_HEADS.get(impl.num_heads) == 128
+            and _packed_prefill_supported()
             and current_platform.is_device_capability_family(100)
             and not self._fp8_query
             and not self._batch_invariant_sparse
