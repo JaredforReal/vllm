@@ -36,6 +36,7 @@ static SPECS: &[&dyn ModelProcessorSpec] = &[
 /// model's own metadata.
 const MODEL_TYPE_ALIASES: &[(&str, &str)] = &[
     ("kimi_k31", "kimi_k3"), // Kimi K3.1 ships K3's vision tower and preprocessing unchanged.
+    ("glm_loop", "glm5_next"), // GLM-5.4 ships GLM-5.3-Flash's processor and media tokens unchanged.
 ];
 
 /// `(model_type, modality, item count)` caps per prompt for a modality that

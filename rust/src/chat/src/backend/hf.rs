@@ -140,7 +140,11 @@ impl HfChatBackend {
             )),
             RendererSelection::Glm5Next => Arc::new(
                 Glm5NextChatRenderer::new(options.default_chat_template_kwargs)
-                    .with_multimodal(model_type == "glm5_next")
+                    .with_multimodal(matches!(
+                        model_type,
+                        RendererSelection::GLM5_NEXT_LITERAL
+                            | RendererSelection::GLM_LOOP_MODEL_TYPE
+                    ))
                     .with_tokenizer(tokenizer.clone())?,
             ),
         };
