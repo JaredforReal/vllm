@@ -467,6 +467,7 @@ def test_initialize_kv_cache_does_not_dcp_shard_mamba_block_table(
     parallel_config = SimpleNamespace(
         decode_context_parallel_size=dcp_size,
         max_dcp_size=dcp_size,
+        kv_cache_dcp_size=dcp_size,
         cp_kv_cache_interleave_size=1,
     )
     vllm_config = SimpleNamespace(
@@ -514,7 +515,6 @@ def test_append_block_ids_rejects_write_past_row_capacity():
 
     block_tables = BlockTables.__new__(BlockTables)
     block_tables.num_kv_cache_groups = 1
-    block_tables.blocks_per_kv_block = [1]
     # append_block_ids only touches .gpu and .stage_write on each table.
     block_tables.block_tables = [_BlockTable()]  # type: ignore[list-item]  # duck-typed stub
     block_tables.num_blocks = SimpleNamespace(

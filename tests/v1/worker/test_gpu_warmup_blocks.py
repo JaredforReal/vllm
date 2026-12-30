@@ -426,7 +426,7 @@ def _row_length_config(dcp_world_size: int = 1) -> SimpleNamespace:
     before the row clamp."""
     return SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=False),
-        parallel_config=SimpleNamespace(max_dcp_size=dcp_world_size),
+        parallel_config=SimpleNamespace(kv_cache_dcp_size=dcp_world_size),
     )
 
 

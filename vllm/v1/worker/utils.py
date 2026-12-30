@@ -41,6 +41,7 @@ from vllm.v1.kv_cache_interface import (
     create_kv_cache_views,
     get_block_table_width,
 )
+from vllm.v1.worker.gpu.generic_kvp import gathered_block_sizes
 
 logger = init_logger(__name__)
 
@@ -291,13 +292,18 @@ class AttentionGroup:
         kv_cache_group: KVCacheGroup | None = None,
     ):
         spec = self.kv_cache_spec
+        table_block_size = spec.block_size
+        if kv_cache_group is not None:
+            (table_block_size,) = gathered_block_sizes(
+                [kv_cache_group], vllm_config.parallel_config
+            )
         if kernel_block_size is not None and isinstance(spec, AttentionSpec):
             # A backend in a packed KV cache group may need smaller blocks than
             # the group is split into.
             kernel_block_size = select_common_block_size(
                 kernel_block_size, [self.backend], [spec], [self.layer_names]
             )
-            if kernel_block_size != spec.block_size:
+            if kernel_block_size != table_block_size:
                 self.kernel_block_size = kernel_block_size
         if kernel_block_size is None:
             kv_cache_spec_builder = self.kv_cache_spec
@@ -312,7 +318,7 @@ class AttentionGroup:
             max_num_blocks = kv_cache_group.max_num_blocks_per_req(vllm_config)
             width = get_block_table_width(max_num_blocks, self.kv_cache_spec.block_size)
             if kernel_block_size is not None:
-                width *= self.kv_cache_spec.block_size // kernel_block_size
+                width *= table_block_size // kernel_block_size
             if builder_cls.requires_block_table_width:
                 builder_kwargs["block_table_width"] = width
         if self.kernel_block_size is not None:
@@ -328,7 +334,7 @@ class AttentionGroup:
                 device=device,
             )
             self.kernel_block_offsets = torch.arange(
-                spec.block_size // self.kernel_block_size,
+                table_block_size // self.kernel_block_size,
                 dtype=torch.int32,
                 device=device,
             )
@@ -381,7 +387,8 @@ class AttentionGroup:
         if self.kernel_block_size is None:
             return block_table
         assert self.kernel_block_table is not None
-        blocks_per_kv_block = self.kv_cache_spec.block_size // self.kernel_block_size
+        assert self.kernel_block_offsets is not None
+        blocks_per_kv_block = len(self.kernel_block_offsets)
         rows, cols = block_table.shape
         out = self.kernel_block_table[ubatch_idx, :rows, : cols * blocks_per_kv_block]
         torch.add(

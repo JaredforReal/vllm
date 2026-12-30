@@ -19,6 +19,7 @@ speculative and recomputed by the next draft prefill, so they are not persisted.
 import functools
 import itertools
 from collections import defaultdict
+from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any
 
@@ -26,7 +27,7 @@ import numpy as np
 import torch
 import torch.distributed._symmetric_memory as symm_mem
 
-from vllm.config import VllmConfig
+from vllm.config import ParallelConfig, VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.parallel import ParallelGroup
 from vllm.logger import init_logger
@@ -34,11 +35,12 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheSpec
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import _load_ptr
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.block_table import BlockTables
     from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
+    from vllm.v1.worker.gpu.states import RequestState
 
 logger = init_logger(__name__)
 
@@ -160,37 +162,23 @@ def _page_stride(spec: KVCacheSpec) -> int:
     return round_up(spec.page_size_bytes, spec.get_block_stride_alignment())
 
 
+def gathered_block_sizes(
+    groups: Iterable[KVCacheGroup], parallel_config: ParallelConfig
+) -> list[int]:
+    """Tokens per block-table entry of each group: under `--dcp-gather`, attention
+    reads every rank's shard of a block."""
+    size = parallel_config.dcp_gather_size
+    return [g.block_size * (size if g.dcp_sharded else 1) for g in groups]
+
+
 def maybe_build_generic_kvp(
     runner: "GPUModelRunner", kv_caches: dict[str, torch.Tensor]
 ) -> "GenericKVP | None":
-    """Build the runtime once the KV caches exist."""
-    size = runner.parallel_config.dcp_gather_size
-    if size == 1:
+    """Build the runtime once the KV caches exist, if attention gathers them."""
+    if runner.parallel_config.dcp_gather_size == 1:
         return None
-    speculative_config = runner.speculative_config
-    if (
-        runner.speculator is not None
-        and speculative_config is not None
-        and speculative_config.prefill_context_kv_only
-    ):
-        draft_layers = runner.speculator.draft_attn_layer_names
-        if any(
-            g.dcp_sharded and draft_layers.intersection(g.layer_names)
-            for g in runner.kv_cache_config.kv_cache_groups
-        ):
-            raise NotImplementedError(
-                "DCP gather needs a prefill_context_kv_only drafter's KV cache to "
-                "stay unsharded (e.g. a sliding window): it bypasses acquire/release."
-            )
-    layers = runner.compilation_config.static_forward_context
     return GenericKVP(
-        runner.kv_cache_config,
-        kv_caches,
-        layers,
-        runner.block_tables,
-        runner.num_speculative_steps,
-        getattr(runner.speculator, "draft_attn_layer_names", set()),
-        size,
+        runner.vllm_config, runner.kv_cache_config, kv_caches, runner.block_tables
     )
 
 
@@ -207,19 +195,21 @@ def get_generic_kvp() -> "GenericKVP | None":
 class GenericKVP:
     def __init__(
         self,
+        vllm_config: VllmConfig,
         config: KVCacheConfig,
         kv_caches: dict[str, torch.Tensor],
-        layers: dict[str, Any],
-        block_tables: "BlockTables",
-        num_spec_tokens: int,
-        draft_layer_names: set[str],
-        size: int,
+        block_tables: BlockTables,
     ):
         global _built
         _built = True
         # Ranks each KV cache block is sharded across.
-        self.size = size
-        self.draft_layer_names = frozenset(draft_layer_names)
+        self.size = size = vllm_config.parallel_config.dcp_gather_size
+        layers = vllm_config.compilation_config.static_forward_context
+        self.draft_layer_names = {
+            name
+            for name, layer in layers.items()
+            if getattr(layer, "is_draft_layer", False)
+        }
         first = torch.distributed.get_rank() // size * size
         # TP and PCP are the innermost rank dimensions: these ranks run the
         # same requests.
@@ -241,10 +231,16 @@ class GenericKVP:
         for g, group_config in enumerate(config.kv_cache_groups):
             if not group_config.dcp_sharded:
                 continue
-            assert block_tables.blocks_per_kv_block[g] == size, (
-                f"GenericKVP requires blocks_per_kv_block[{g}] == {size}, "
-                f"got {block_tables.blocks_per_kv_block[g]}"
-            )
+            if (
+                (spec_config := vllm_config.speculative_config) is not None
+                and spec_config.prefill_context_kv_only
+                and not self.draft_layer_names.isdisjoint(group_config.layer_names)
+            ):
+                raise NotImplementedError(
+                    "DCP gather needs a prefill_context_kv_only drafter's KV cache to "
+                    "stay unsharded (e.g. a sliding window): it bypasses "
+                    "acquire/release."
+                )
             for name in group_config.layer_names:
                 cache = kv_caches[name]
                 if cache.shape[0] != config.num_blocks:
@@ -279,7 +275,7 @@ class GenericKVP:
         self._event = torch.Event()
         self._event_pending = False
         self.block_tables = block_tables
-        self.num_spec_tokens = num_spec_tokens
+        self.num_spec_tokens = vllm_config.num_speculative_tokens
         # Per group: the block table, and the positions in it of the blocks the
         # forward writes ("w") and of the blocks it reads ("r").
         self.blocks: dict[int, Any] = {
@@ -289,7 +285,7 @@ class GenericKVP:
         # so prepare() slices without runtime allocations.
         self._pos_bufs: dict[int, dict[Any, tuple[torch.Tensor, torch.Tensor]]] = {}
         for g in self.blocks:
-            max_pos = block_tables.block_tables[g].gpu.numel() // size
+            max_pos = block_tables.block_tables[g].gpu.numel()
             self._pos_bufs[g] = {
                 k: (
                     torch.empty(max_pos, dtype=torch.int64, pin_memory=PIN_MEMORY),
@@ -308,7 +304,9 @@ class GenericKVP:
         self.epoch = 0
         self.stream = torch.Stream(device=device)
 
-    def prepare(self, batch: "BatchReqState | None", num_computed: np.ndarray) -> None:
+    def prepare(
+        self, batch: "BatchReqState | None", req_states: "RequestState"
+    ) -> None:
         """Start pulling the KV cache blocks of `batch`'s requests."""
         global _active
         # A step without a draft prefill leaves the draft layer gathered.
@@ -320,6 +318,7 @@ class GenericKVP:
         self.unbound = []
         if batch is None:
             return
+        num_computed = req_states.num_computed_tokens_np
         reqs: np.ndarray = batch.idx_mapping_np.astype(np.int64)
         assert (reqs >= 0).all()
         end = num_computed[reqs] + batch.num_scheduled_tokens
@@ -345,7 +344,7 @@ class GenericKVP:
                     f"reserved {cpu_buf.numel()}"
                 )
             j = np.arange(total) - np.repeat(np.cumsum(n) - n - lo, n)
-            pos = np.repeat(reqs * table.stride(0), n) + j * self.size
+            pos = np.repeat(reqs * table.stride(0), n) + j
             cpu_buf[:total].numpy()[:] = pos
             gpu_buf[:total].copy_(cpu_buf[:total], non_blocking=True)
             return gpu_buf[:total]
@@ -356,7 +355,7 @@ class GenericKVP:
         for g in self.blocks:
             table = self.block_tables.block_tables[g].gpu
             tokens = self.block_tables.block_sizes[g]
-            num_blocks = self.block_tables.num_blocks.np[g, reqs] // self.size
+            num_blocks = self.block_tables.num_blocks.np[g, reqs]
             bufs = self._pos_bufs[g]
             w_hi = np.minimum((end - 1) // tokens + 1, num_blocks)
             # Own caches only need blocks holding previously computed tokens;
@@ -368,18 +367,11 @@ class GenericKVP:
             }
             self.blocks[g] = (table, pos_map)
         self._pos_copied.record()
+        # Peers may still be copying blocks (e.g. a partial prefix hit's
+        # copy-on-write) that this forward pulls.
+        self.handle.barrier()
         _active = self
         self._advance()
-
-    def wait_peer_copies(self) -> None:
-        """Order this step's pulls after every rank's block copies (e.g. a
-        partial prefix hit's copy-on-write): peers read the copied pages."""
-        self.handle.barrier()
-
-    def wait_writes(self) -> None:
-        """Order the compute stream after every page written back so far, e.g.
-        before a connector saves this rank's KV cache."""
-        torch.accelerator.current_stream().wait_stream(self.stream)
 
     def _index(self, name: str) -> int:
         index = _layer_index(name)
@@ -413,6 +405,11 @@ class GenericKVP:
         with self.stream:
             done, self.index = self.index, self.next[self.index]
             for index, pull in ((done, False), (self.index, True)):
+                if pull and (index is None or index >= _DRAFT_LAYER_OFFSET):
+                    # The target or draft forward is done: what follows on the
+                    # compute stream (e.g. a KV connector's save, or zeroing freed
+                    # blocks) must see its write-backs.
+                    compute.wait_stream(self.stream)
                 for g, rows, peers, row_stride in self.layers.get(index, []):
                     table, pos_map = self.blocks[g]
                     pos = pos_map["r" if pull else "w"]
@@ -428,10 +425,8 @@ class GenericKVP:
             self._event.record(self.stream)
             self._event_pending = True
         if self.index is None:
-            # The forward is done. Peers read its write-backs, and blocks it
-            # freed may be zeroed next.
+            # Peers read this forward's write-backs next.
             _active = None
-            compute.wait_stream(self.stream)
             self.handle.barrier()
 
 
@@ -447,7 +442,7 @@ def _copy_pages(
     base = _load_ptr(peers_ptr + rank, tl.int64)
     for i in range(tl.program_id(0), num_positions, tl.num_programs(0)):
         position = tl.load(positions_ptr + i)
-        block = (tl.load(table_ptr + position) // size).to(tl.int64)
+        block = tl.load(table_ptr + position).to(tl.int64)
         row = block * size + rank
         if tl.atomic_xchg(claims_ptr + row, epoch) != epoch:
             scratch_row = scratch_ptr + row * scratch_stride

@@ -165,7 +165,7 @@ class SingleTypeKVCacheManager(ABC):
                 encoder length for encoder-decoder models.
 
         """
-        dcp_world_size = vllm_config.parallel_config.max_dcp_size
+        dcp_world_size = vllm_config.parallel_config.kv_cache_dcp_size
         kv_shard_count = dcp_world_size if dcp_sharded else 1
         return cdiv(max_len, block_size * kv_shard_count)
 
