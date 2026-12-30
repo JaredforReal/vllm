@@ -68,16 +68,21 @@ def _build(monkeypatch, layers: dict[str, _Layer]):
     block_tables = SimpleNamespace(
         block_tables=[SimpleNamespace(gpu=tables)],
         num_blocks=SimpleNamespace(np=num_blocks),
-        block_sizes=[PAGE_TOKENS * SIZE],
-        blocks_per_kv_block=[SIZE],
+        block_sizes=[PAGE_TOKENS],
     )
-    runtime = kvp.GenericKVP(config, kv_caches, layers, block_tables, 0, set(), SIZE)
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(dcp_gather_size=SIZE),
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+        speculative_config=None,
+        num_speculative_tokens=0,
+    )
+    runtime = kvp.GenericKVP(vllm_config, config, kv_caches, block_tables)
     num_computed = np.zeros(4, dtype=np.int32)
     num_computed[[2, 0]] = PAGE_TOKENS * SIZE
     batch = SimpleNamespace(
         idx_mapping_np=np.array([2, 0]), num_scheduled_tokens=np.array([3, 2])
     )
-    runtime.prepare(batch, num_computed)
+    runtime.prepare(batch, SimpleNamespace(num_computed_tokens_np=num_computed))
     return runtime, kv_caches
 
 
@@ -125,18 +130,16 @@ def test_layers_see_all_pages_and_persist_new_writes(monkeypatch, copy_ctas):
 
 
 @requires_cuda
-def test_block_tables_kernel_block_size_expansion() -> None:
-    from vllm.v1.worker.gpu.block_table import BlockTables
-
-    bt = BlockTables(
-        block_sizes=[256],
-        kernel_block_sizes=[64],
+def test_gathered_block_tables_expand_blocks() -> None:
+    bt = kvp.GatheredBlockTables(
+        4,
+        block_sizes=[64],
+        dcp_sharded=[True],
         max_num_reqs=4,
         max_num_batched_tokens=512,
-        max_num_blocks_per_group=[4],
+        max_num_blocks_per_group=[14],
         device=torch.device("cuda"),
     )
-    assert bt.blocks_per_kv_block == [4]
     assert bt.block_tables[0].gpu.shape == (4, 16)
     bt.append_block_ids(req_index=1, new_block_ids=([3, 7],), overwrite=True)
     bt.apply_staged_writes()

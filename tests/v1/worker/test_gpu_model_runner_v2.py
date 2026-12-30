@@ -414,7 +414,9 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
         captured.update(kwargs)
         raise BlockTablesCaptured
 
-    monkeypatch.setattr(model_runner_module, "BlockTables", capture_block_tables)
+    monkeypatch.setattr(
+        model_runner_module, "block_tables_cls", lambda _: capture_block_tables
+    )
 
     with pytest.raises(BlockTablesCaptured):
         runner.initialize_kv_cache(kv_cache_config)
@@ -514,7 +516,6 @@ def test_append_block_ids_rejects_write_past_row_capacity():
 
     block_tables = BlockTables.__new__(BlockTables)
     block_tables.num_kv_cache_groups = 1
-    block_tables.blocks_per_kv_block = [1]
     # append_block_ids only touches .gpu and .stage_write on each table.
     block_tables.block_tables = [_BlockTable()]  # type: ignore[list-item]  # duck-typed stub
     block_tables.num_blocks = SimpleNamespace(
