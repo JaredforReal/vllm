@@ -10,10 +10,12 @@ import pytest
 import torch
 
 import vllm.v1.worker.gpu.generic_kvp as kvp
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import CUDAGraphMode, ParallelConfig
 from vllm.config.parallel import ParallelGroup
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
+from vllm.v1.worker.utils import AttentionGroup
 
 SIZE = 2
 RANK = 1
@@ -24,6 +26,12 @@ SPEC = MLAAttentionSpec(
     block_size=PAGE_TOKENS, num_kv_heads=1, head_size=8, dtype=torch.uint8
 )
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+
+
+class _Builder(SimpleNamespace):
+    requires_block_table_width = False
+
+    def __init__(self, *args) -> None: ...
 
 
 class _Layer(SimpleNamespace):
@@ -58,17 +66,15 @@ def _build(monkeypatch, layers: dict[str, _Layer]):
         layer_names=NAMES, dcp_sharded=True, kv_cache_specs=dict.fromkeys(NAMES, SPEC)
     )
     config = SimpleNamespace(kv_cache_groups=[group], num_blocks=NUM_BLOCKS)
-    # Block tables hold each block's kernel blocks b * SIZE + r.
     tables = torch.zeros(4, 8, dtype=torch.int32, device="cuda")
     num_blocks = np.zeros((1, 4), dtype=np.int32)
     for req, blocks in {2: [3, 5], 0: [3, 6]}.items():
-        kernel_blocks = [b * SIZE + r for b in blocks for r in range(SIZE)]
-        tables[req, : len(kernel_blocks)] = torch.tensor(kernel_blocks)
-        num_blocks[0, req] = len(kernel_blocks)
+        tables[req, : len(blocks)] = torch.tensor(blocks)
+        num_blocks[0, req] = len(blocks)
     block_tables = SimpleNamespace(
         block_tables=[SimpleNamespace(gpu=tables)],
         num_blocks=SimpleNamespace(np=num_blocks),
-        block_sizes=[PAGE_TOKENS],
+        block_sizes=[PAGE_TOKENS * SIZE],
     )
     vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(dcp_gather_size=SIZE),
@@ -129,34 +135,34 @@ def test_layers_see_all_pages_and_persist_new_writes(monkeypatch, copy_ctas):
         assert (persistent[:, 0, 0] == RANK).all()
 
 
-@requires_cuda
-def test_gathered_block_tables_expand_blocks() -> None:
-    bt = kvp.GatheredBlockTables(
-        4,
-        block_sizes=[64],
-        dcp_sharded=[True],
-        max_num_reqs=4,
-        max_num_batched_tokens=512,
-        max_num_blocks_per_group=[14],
-        device=torch.device("cuda"),
+def test_attention_splits_gathered_blocks_into_every_ranks_shard() -> None:
+    """Block-table entries of a sharded group cover every rank's tokens;
+    replicated caches (e.g. a sliding window) keep their blocks."""
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=1024),
+        parallel_config=ParallelConfig(),
+        scheduler_config=SimpleNamespace(max_num_seqs=1),
     )
-    assert bt.block_tables[0].gpu.shape == (4, 16)
-    bt.append_block_ids(req_index=1, new_block_ids=([3, 7],), overwrite=True)
-    bt.apply_staged_writes()
-    assert bt.block_tables[0].gpu[1, :8].tolist() == [12, 13, 14, 15, 28, 29, 30, 31]
-    slots = bt.compute_slot_mappings(
-        torch.tensor([1], dtype=torch.int32, device="cuda"),
-        torch.tensor([0, 5], dtype=torch.int32, device="cuda"),
-        torch.tensor([0, 63, 64, 255, 256], dtype=torch.int32, device="cuda"),
-        num_tokens_padded=5,
+    vllm_config.parallel_config.dcp_gather_size = SIZE
+    backend = SimpleNamespace(
+        get_builder_cls=lambda: _Builder,
+        get_supported_kernel_block_sizes_for_layers=lambda *_: [PAGE_TOKENS],
     )
-    assert slots[0, :5].tolist() == [
-        12 * 64,
-        12 * 64 + 63,
-        13 * 64,
-        15 * 64 + 63,
-        28 * 64,
-    ]
+    blocks = torch.tensor([[3, 5]], dtype=torch.int32)
+    for spec, block_size, kernel_blocks in (
+        (SPEC, PAGE_TOKENS * SIZE, [6, 7, 10, 11]),
+        (replace(SPEC, dcp_sharded=False), PAGE_TOKENS, [3, 5]),
+    ):
+        kv_cache_group = new_kv_cache_group(["attn"], spec)
+        block_sizes = kvp.gathered_block_sizes(
+            [kv_cache_group], vllm_config.parallel_config
+        )
+        assert block_sizes == [block_size]
+        group = AttentionGroup(backend, ["attn"], spec, 0)
+        group.create_metadata_builders(
+            vllm_config, "cpu", PAGE_TOKENS, kv_cache_group=kv_cache_group
+        )
+        assert group.map_to_kernel_block_table(blocks).tolist() == [kernel_blocks]
 
 
 def test_scratch_bytes_count_each_sharded_cache_shape_once() -> None:

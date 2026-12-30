@@ -19,7 +19,7 @@ speculative and recomputed by the next draft prefill, so they are not persisted.
 import functools
 import itertools
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any
 
@@ -162,48 +162,13 @@ def _page_stride(spec: KVCacheSpec) -> int:
     return round_up(spec.page_size_bytes, spec.get_block_stride_alignment())
 
 
-class GatheredBlockTables(BlockTables):
-    """Block tables for attention over gathered KV cache blocks: each block of a
-    sharded group is `gather_size` consecutive kernel blocks, one per rank."""
-
-    def __init__(
-        self,
-        gather_size: int,
-        *,
-        dcp_sharded: list[bool],
-        max_num_blocks_per_group: list[int],
-        **kwargs: Any,
-    ):
-        self.kernel_blocks_per_block = [gather_size if s else 1 for s in dcp_sharded]
-        super().__init__(
-            dcp_sharded=dcp_sharded,
-            max_num_blocks_per_group=[
-                round_up(width, n)
-                for width, n in zip(
-                    max_num_blocks_per_group, self.kernel_blocks_per_block
-                )
-            ],
-            **kwargs,
-        )
-
-    def append_block_ids(
-        self,
-        req_index: int,
-        new_block_ids: tuple[Sequence[int], ...],
-        overwrite: bool,
-    ) -> None:
-        kernel_block_ids = tuple(
-            [block_id * n + rank for block_id in block_ids for rank in range(n)]
-            for block_ids, n in zip(new_block_ids, self.kernel_blocks_per_block)
-        )
-        super().append_block_ids(req_index, kernel_block_ids, overwrite)
-
-
-def block_tables_cls(parallel_config: ParallelConfig) -> Callable[..., BlockTables]:
-    """The block tables to build, given whether attention gathers the KV cache."""
-    if parallel_config.dcp_gather_size == 1:
-        return BlockTables
-    return functools.partial(GatheredBlockTables, parallel_config.dcp_gather_size)
+def gathered_block_sizes(
+    groups: Iterable[KVCacheGroup], parallel_config: ParallelConfig
+) -> list[int]:
+    """Tokens per block-table entry of each group: under `--dcp-gather`, attention
+    reads every rank's shard of a block."""
+    size = parallel_config.dcp_gather_size
+    return [g.block_size * (size if g.dcp_sharded else 1) for g in groups]
 
 
 def maybe_build_generic_kvp(
@@ -320,7 +285,7 @@ class GenericKVP:
         # so prepare() slices without runtime allocations.
         self._pos_bufs: dict[int, dict[Any, tuple[torch.Tensor, torch.Tensor]]] = {}
         for g in self.blocks:
-            max_pos = block_tables.block_tables[g].gpu.numel() // size
+            max_pos = block_tables.block_tables[g].gpu.numel()
             self._pos_bufs[g] = {
                 k: (
                     torch.empty(max_pos, dtype=torch.int64, pin_memory=PIN_MEMORY),
@@ -379,7 +344,7 @@ class GenericKVP:
                     f"reserved {cpu_buf.numel()}"
                 )
             j = np.arange(total) - np.repeat(np.cumsum(n) - n - lo, n)
-            pos = np.repeat(reqs * table.stride(0), n) + j * self.size
+            pos = np.repeat(reqs * table.stride(0), n) + j
             cpu_buf[:total].numpy()[:] = pos
             gpu_buf[:total].copy_(cpu_buf[:total], non_blocking=True)
             return gpu_buf[:total]
@@ -389,8 +354,8 @@ class GenericKVP:
         zeros = np.zeros_like(computed)
         for g in self.blocks:
             table = self.block_tables.block_tables[g].gpu
-            tokens = self.block_tables.block_sizes[g] * self.size
-            num_blocks = self.block_tables.num_blocks.np[g, reqs] // self.size
+            tokens = self.block_tables.block_sizes[g]
+            num_blocks = self.block_tables.num_blocks.np[g, reqs]
             bufs = self._pos_bufs[g]
             w_hi = np.minimum((end - 1) // tokens + 1, num_blocks)
             # Own caches only need blocks holding previously computed tokens;
@@ -477,7 +442,7 @@ def _copy_pages(
     base = _load_ptr(peers_ptr + rank, tl.int64)
     for i in range(tl.program_id(0), num_positions, tl.num_programs(0)):
         position = tl.load(positions_ptr + i)
-        block = (tl.load(table_ptr + position) // size).to(tl.int64)
+        block = tl.load(table_ptr + position).to(tl.int64)
         row = block * size + rank
         if tl.atomic_xchg(claims_ptr + row, epoch) != epoch:
             scratch_row = scratch_ptr + row * scratch_stride

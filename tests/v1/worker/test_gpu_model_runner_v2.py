@@ -414,9 +414,7 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
         captured.update(kwargs)
         raise BlockTablesCaptured
 
-    monkeypatch.setattr(
-        model_runner_module, "block_tables_cls", lambda _: capture_block_tables
-    )
+    monkeypatch.setattr(model_runner_module, "BlockTables", capture_block_tables)
 
     with pytest.raises(BlockTablesCaptured):
         runner.initialize_kv_cache(kv_cache_config)
@@ -469,6 +467,7 @@ def test_initialize_kv_cache_does_not_dcp_shard_mamba_block_table(
     parallel_config = SimpleNamespace(
         decode_context_parallel_size=dcp_size,
         max_dcp_size=dcp_size,
+        kv_cache_dcp_size=dcp_size,
         cp_kv_cache_interleave_size=1,
     )
     vllm_config = SimpleNamespace(

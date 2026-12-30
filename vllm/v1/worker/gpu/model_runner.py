@@ -127,6 +127,7 @@ from vllm.v1.worker.gpu.attn_utils import (
     init_kv_cache,
     warn_if_kv_cache_dtype_recipe_unused,
 )
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
 from vllm.v1.worker.gpu.cp_utils import (
     check_attention_cp_compatibility,
@@ -144,7 +145,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
-from vllm.v1.worker.gpu.generic_kvp import block_tables_cls, maybe_build_generic_kvp
+from vllm.v1.worker.gpu.generic_kvp import gathered_block_sizes, maybe_build_generic_kvp
 from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -835,8 +836,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.adaptive_verification is not None and self.draft_early_exit is not None:
             self.adaptive_verification.enable_draft_early_exit(self.draft_early_exit)
 
-        self.block_tables = block_tables_cls(self.parallel_config)(
-            block_sizes=[g.block_size for g in kv_cache_groups],
+        self.block_tables = BlockTables(
+            block_sizes=gathered_block_sizes(kv_cache_groups, self.parallel_config),
             max_num_reqs=self.max_num_reqs,
             max_num_batched_tokens=self.max_num_tokens,
             max_num_blocks_per_group=max_num_blocks_per_group,
